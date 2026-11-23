@@ -268,6 +268,11 @@
   #chargeDlg .kinds{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:6px 0 10px}
   #chargeDlg .kinds label{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:var(--r);padding:10px;cursor:pointer;color:var(--ink);font-size:14px;margin:0}
   #chargeDlg .kinds input{width:18px;height:18px;margin:0}
+  #balDlg .inv{display:flex;gap:10px;align-items:center;padding:8px 2px;border-bottom:1px solid var(--line);margin:0;font-weight:400;color:var(--ink);cursor:pointer}
+  #balDlg .inv input{width:20px;height:20px;flex:none} #balDlg .inv .a{margin-left:auto;font-variant-numeric:tabular-nums;font-weight:600}
+  #balDlg .list{max-height:300px;overflow:auto;border-top:1px solid var(--line);margin:8px 0}
+  #balDlg .apply{background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:8px 10px;font-size:13px;margin-top:10px}
+  #chargeDlg .warn{background:#fff4e5;border:1px solid #e0a040;color:#6b4300;border-radius:var(--r);padding:8px 10px;font-size:13px;margin-top:10px;font-weight:600}
   #chargeDlg .rcpt{background:var(--bg);border:1px solid var(--line);border-radius:var(--r);padding:8px 10px;font-size:13px;margin-top:10px}
   @media (max-width:520px){#chargeDlg .kinds{grid-template-columns:1fr}}
   .ctr{display:flex;gap:8px;align-items:center;border:1px solid var(--line);border-radius:var(--r);padding:8px 10px;margin-top:6px;background:var(--bg);flex-wrap:wrap}
@@ -494,6 +499,19 @@ details.ssamore summary{cursor:pointer;font-weight:600}
     <div id="rfBody"></div>
     <div class="meta" id="rfErr" style="color:var(--red);font-weight:600;margin-top:8px"></div>
     <div class="actions"><button type="button" class="primary" id="rfGo" disabled>Refund</button></div>
+  </div>
+</dialog>
+
+<!-- Charge open balance: pay invoices that are already in QuickBooks -->
+<dialog id="balDlg" class="big">
+  <div class="body">
+    <h3 id="balTitle">Charge open balance</h3>
+    <div id="balBody"></div>
+    <div class="meta" id="balErr" style="color:var(--red);font-weight:600;margin-top:8px"></div>
+    <div class="actions">
+      <button type="button" id="balCancel">Cancel</button>
+      <button type="button" class="primary" id="balRun" hidden>Charge card</button>
+    </div>
   </div>
 </dialog>
 
@@ -3975,7 +3993,9 @@ function renderSvcBills(){
     box.innerHTML=h; box.hidden=!h;
   });
   document.querySelectorAll("#svcList [data-fifty]").forEach(b=>b.onclick=()=>{ if(armed(b,"Tap again to set up billing")) billFifty(openId, b.dataset.fifty); });
-  const bar=$("#chargeBar"); if(bar){ bar.innerHTML = `<button type="button" class="small" id="chgOpen">Add a charge</button><span class="meta">Snow visit past 16, lights service call, or anything else.</span>`; $("#chgOpen").onclick=()=>openChargeDlg(openId); }
+  const bar=$("#chargeBar"); if(bar){ const cB=clients[openId], owes = !!cB && +cB.qbBalance>0;
+    bar.innerHTML = `<button type="button" class="small" id="chgOpen">Add a charge</button>${owes?`<button type="button" class="small" id="balOpen">Charge open balance (${money(cB.qbBalance)})</button>`:""}<span class="meta">${owes?"Open balance pays invoices already in QuickBooks. Add a charge is for new work.":"Snow visit past 16, lights service call, or anything else."}</span>`;
+    $("#chgOpen").onclick=()=>openChargeDlg(openId); const bo=$("#balOpen"); if(bo) bo.onclick=()=>openBalanceDlg(openId); }
 }
 // Landscaping 50/50: half due now, the balance waits until the job is set to Done. Not on the Undo list (money rows).
 async function billFifty(clientId, sid){
@@ -3997,6 +4017,79 @@ const CHG_KINDS = [
   { k:"callL", t:`Lights service call, ladder ($${SSA_CALL.ladder})`, trig:"call", amt:SSA_CALL.ladder, word:"ladder" },
   { k:"other", t:"Something else", trig:"other" } ];
 const CHG_MAX = 3000; // the signing service holds anything over its per-charge cap too
+// ---------- Charge open balance (Nov 21, 2026) ----------
+// The invoices come from QuickBooks through the signing service: the CRM writes a one-time request, the service
+// writes the list to sync/qbInv/<client>. The charge row carries the invoices it pays; the service books a Payment
+// against them, so no second sale is recorded.
+let bal = null;
+/** Spreads an amount over invoices, oldest first. Returns [{id,no,date,balance,pay}] for the ones that get money. */
+function balSpread(list, amount){
+  let left=r2(amount); const out=[];
+  for(const i of list){ if(!(left>0)) break; const pay=r2(Math.min(left, i.balance)); if(pay>0){ out.push({ ...i, pay }); left=r2(left-pay); } }
+  return { lines:out, left };
+}
+async function openBalanceDlg(clientId){
+  const c=clients[clientId]; if(!c) return;
+  bal = { clientId, list:null, on:{} };
+  $("#balTitle").textContent = `Charge open balance: ${c.name||""}`; $("#balErr").textContent=""; $("#balRun").hidden=true;
+  $("#balBody").innerHTML = `<p class="meta">Reading the open invoices from QuickBooks.</p>`;
+  $("#balDlg").showModal();
+  const fail = m => { if(bal && bal.clientId===clientId) $("#balBody").innerHTML = `<p class="meta" style="color:var(--red);font-weight:600">${esc(m)}</p>`; };
+  if(!svcReady()) return fail("Set up the signing service first: More, Contracts, Signing service.");
+  try{ await db.ref("sync/qbInv/"+clientId+"/req").set({ at:Date.now(), by:me.email }); }catch(e){ return fail("Not started: "+(e.code||e.message)); }
+  const R=await svcCall("invoices",{ k:clientId });
+  if(!bal || bal.clientId!==clientId) return;
+  if(!R) return fail("No answer from the signing service. Close this and try again.");
+  if(!R.ok) return fail("QuickBooks did not answer: "+(R.error||"unknown error")+(/Unknown|action/i.test(R.error||"")?"":"")+" If this says the action is unknown, the signing service needs the newest Code.gs.");
+  let got=null; try{ got=(await db.ref("sync/qbInv/"+clientId).once("value")).val(); }catch(e){ return fail("Could not read the list: "+(e.code||e.message)); }
+  bal.list = Object.values((got&&got.list)||{}).filter(i=>i && +i.balance>0).sort((a,b)=>String(a.date).localeCompare(String(b.date)) || String(a.no).localeCompare(String(b.no)));
+  bal.list.forEach(i=>bal.on[i.id]=true); bal.amount=null;
+  balRender();
+}
+function balPicked(){ return bal.list.filter(i=>bal.on[i.id]); }
+function balRender(){
+  const c=clients[bal.clientId], L=bal.list;
+  if(!L.length){ $("#balRun").hidden=true; $("#balBody").innerHTML=`<p class="meta">QuickBooks shows no open invoices for this client. The card is up to date.</p>`; return; }
+  const P=balPicked(), total=r2(P.reduce((t,i)=>t+i.balance,0)); if(bal.amount==null || bal.amountAuto) { bal.amount=total; bal.amountAuto=true; }
+  $("#balBody").innerHTML = `<p class="meta" style="margin:0">Open invoices in QuickBooks. Untick any you are not collecting today.</p>
+    <div class="list">${L.map(i=>`<label class="inv"><input type="checkbox" data-bal="${esc(i.id)}"${bal.on[i.id]?" checked":""}><span>Invoice ${esc(i.no)} <span class="meta">${esc(fmtDate(i.date))}${i.balance<i.total?" \u00B7 "+money(i.total)+" billed":""}</span></span><span class="a">${money(i.balance)}</span></label>`).join("")}</div>
+    <div class="grid2"><div><label>Amount to charge</label><input id="balAmt" type="number" inputmode="decimal" step="0.01" min="0" value="${bal.amount||""}"></div>
+      <div><label>Ticked total</label><div style="padding:10px 0;font-weight:700;font-size:18px" id="balTot">${money(total)||"$0"}</div></div></div>
+    <div class="apply" id="balApply"></div>
+    <p class="meta" style="margin:8px 0 0">${apiCard(c)?`Card on file: ${esc(payOnFileLabel(c))}. The receipt is emailed to the client. QuickBooks records a payment on these invoices, not a new sale.`:"No saved card on this client. Take the payment in QuickBooks against these invoices."}</p>`;
+  $("#balBody").querySelectorAll("[data-bal]").forEach(cb=>cb.onchange=()=>{ bal.on[cb.dataset.bal]=cb.checked; bal.amountAuto=true; balRender(); });
+  $("#balAmt").oninput=()=>{ bal.amount=r2(+$("#balAmt").value||0); bal.amountAuto=false; balApply(); };
+  balApply();
+}
+function balApply(){
+  const c=clients[bal.clientId], P=balPicked(), total=r2(P.reduce((t,i)=>t+i.balance,0)), amt=r2(+bal.amount||0), box=$("#balApply"), run=$("#balRun"), err=$("#balErr");
+  err.textContent=""; run.dataset.armed=""; run.classList.remove("danger");
+  const bad = m => { box.innerHTML=`<span class="meta">${esc(m)}</span>`; run.hidden=true; };
+  if(!P.length) return bad("Tick at least one invoice.");
+  if(!(amt>0)) return bad("Enter an amount above zero.");
+  if(amt>total+0.004) return bad(`That is more than the ${money(total)} ticked. Tick more invoices or lower the amount.`);
+  if(amt>CHG_MAX) return bad(`Over ${money(CHG_MAX)}. Take it by hand in QuickBooks.`);
+  const sp=balSpread(P, amt), short=amt<total-0.004;
+  box.innerHTML = short ? `<b>Partial payment, oldest first:</b> ` + sp.lines.map(l=>l.pay>=l.balance-0.004 ? `invoice ${esc(l.no)} paid in full` : `invoice ${esc(l.no)} gets ${money(l.pay)}, ${money(r2(l.balance-l.pay))} stays open`).join("; ") + (P.length>sp.lines.length?`; ${P.length-sp.lines.length} more ${P.length-sp.lines.length===1?"stays":"stay"} open`:"") + "."
+    : `<b>Pays in full:</b> ${sp.lines.length===1?"invoice":sp.lines.length+" invoices"} ${esc(sp.lines.slice(0,6).map(l=>l.no).join(", "))}${sp.lines.length>6?" and "+(sp.lines.length-6)+" more":""}.`;
+  run.hidden=!apiCard(c); run.textContent=`Charge ${money(amt)} to ${payOnFileLabel(c)}`;
+}
+$("#balCancel").onclick=()=>$("#balDlg").close();
+$("#balDlg").addEventListener("close",()=>{ bal=null; });
+$("#balRun").onclick=async()=>{ const b=$("#balRun"); if(!bal || !bal.list) return;
+  const c=clients[bal.clientId], P=balPicked(), amt=r2(+bal.amount||0), sp=balSpread(P, amt);
+  if(!sp.lines.length || !(amt>0) || sp.left>0.004) return;
+  if(!armed(b,`Tap again: charge ${money(amt)}`)) return;
+  const now=Date.now(), rid=db.ref("sync/qb").push().key, nos=sp.lines.map(l=>l.no);
+  const desc = `Payment on ${nos.length===1?"invoice":"invoices"} ${nos.slice(0,5).join(", ")}${nos.length>5?" and "+(nos.length-5)+" more":""}`;
+  const row = { type:"charge", trigger:"balance", status:"pending", clientId:bal.clientId, amount:amt, date:today(), description:desc,
+    invoices: sp.lines.map(l=>({ id:l.id, no:l.no, amount:l.pay })), ...(sp.lines.length>1 ? { parts: sp.lines.map(l=>({ description:`Invoice ${l.no}, ${fmtDate(l.date)}`, amount:l.pay })) } : {}),
+    createdAt:now, createdBy:me.email, manual:true };
+  b.disabled=true;
+  try{ await db.ref().update({ ["sync/qb/"+rid]:row, [`clientLog/${bal.clientId}/${db.ref("clientLog").push().key}`]:{ text:`Charging the open balance: ${desc}, ${money(amt)}.`, at:now, by:me.email, source:"payment" } }); }
+  catch(e){ b.disabled=false; return $("#balErr").textContent="Not saved: "+(e.code||e.message); }
+  qbRows[rid]=qbRows[rid]||row; b.disabled=false; $("#balDlg").close(); runCharge(rid, null); };
+
 let chg = null;
 async function openChargeDlg(clientId){
   const c=clients[clientId]; if(!c) return;
@@ -4026,7 +4119,8 @@ function chgPreview(){
   $("#chgNoteL").textContent = k==="other" ? "What it is for (shows on the receipt)" : "Note on the receipt (optional)";
   const amt=+$("#chgAmt").value;
   $("#chgPreview").innerHTML = !k ? `<span class="meta">Choose what you are charging for.</span>` :
-    `<b>Receipt reads:</b> ${esc(chgDesc()||"(add what it is for)")} <b>${money(amt)||""}</b>${k==="overage"&&!chg.perVisit?`<div class="meta">No signed snow price found for this client. Enter the amount.</div>`:""}<div class="meta">${apiCard(clients[chg.clientId])?`Card on file: ${payOnFileLabel(clients[chg.clientId])}.`:"No saved card: charge it in QuickBooks, then mark it in Charges to run."}</div>`;
+    `<b>Receipt reads:</b> ${esc(chgDesc()||"(add what it is for)")} <b>${money(amt)||""}</b>${k==="overage"&&!chg.perVisit?`<div class="meta">No signed snow price found for this client. Enter the amount.</div>`:""}<div class="meta">${apiCard(clients[chg.clientId])?`Card on file: ${payOnFileLabel(clients[chg.clientId])}.`:"No saved card: charge it in QuickBooks, then mark it in Charges to run."}</div>`
+    + (k==="other" && +clients[chg.clientId].qbBalance>0 ? `<div class="warn" id="chgWarn">This client has ${money(clients[chg.clientId].qbBalance)} in open invoices. This charge will be new income and will not pay them. Use Charge open balance to pay invoices.</div>` : "");
 }
 function chgCheck(){
   const amt=r2(+$("#chgAmt").value), err=$("#chgErr"); err.textContent="";
@@ -4053,7 +4147,7 @@ $("#chgRun").onclick=async()=>{ const b=$("#chgRun"); if(!chgCheck()) return; if
 // it once, emails the receipt and writes the result back. Cards taken in GoPayment are still charged by a person in
 // QuickBooks and marked here with Charged or Declined. Claude never charges a card. Declined means past due as of today
 // (no late fee; grace is a judgment call). Test charges (TEST agreements, $1) are shown with a TEST tag and never counted.
-const CHARGE_LABEL = { signing:"Due at signing", install:"Lights balance, install day", overage:"Snow visit past 16", call:"Lights service call", deposit:"Landscaping, 50% deposit", completion:"Landscaping balance, when the job is done", other:"Other charge", test:"Test charge, later" };
+const CHARGE_LABEL = { signing:"Due at signing", install:"Lights balance, install day", overage:"Snow visit past 16", call:"Lights service call", deposit:"Landscaping, 50% deposit", completion:"Landscaping balance, when the job is done", other:"Other charge", balance:"Open invoices in QuickBooks", test:"Test charge, later" };
 // What opens each waiting charge. The employee portal will set the same fields when it is built.
 const GATE_TEXT = { install:"Opens when the install is approved (crew day approved, or Installed with Save and charge); a saved card is then charged automatically", completion:"Opens when the job is approved (crew day approved, or Done with Save and charge); a saved card is then charged automatically" };
 const AUTO_TRIG = ["install","completion"];
@@ -4099,7 +4193,7 @@ function chargesHtml(){
   </div>`;
 }
 // Two taps for anything that moves money: the first arms the button for 4 seconds, the second runs it.
-function armed(b, label){ if(b.dataset.armed==="1") return true; const was=b.textContent; b.dataset.armed="1"; b.textContent=label; b.classList.add("danger"); setTimeout(()=>{ if(b.isConnected){ b.dataset.armed=""; b.textContent=was; b.classList.remove("danger"); } },4000); return false; }
+function armed(b, label){ if(b.dataset.armed==="1") return true; const was=b.textContent; b.dataset.armed="1"; b.textContent=label; b.classList.add("danger"); setTimeout(()=>{ if(b.isConnected){ b.dataset.armed=""; b.textContent=was; b.classList.remove("danger"); } },10000); return false; }
 function wireCharges(m){
   m.querySelectorAll("[data-chg]").forEach(b=>b.onclick=()=>moveCharge(b.dataset.chg, b.dataset.to));
   m.querySelectorAll("[data-run]").forEach(b=>b.onclick=()=>{ if(armed(b,`Tap again: charge ${b.dataset.amt}`)) runCharge(b.dataset.run, b); });
